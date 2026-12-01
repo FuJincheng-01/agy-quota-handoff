@@ -1,0 +1,6 @@
+{
+  "name": "agy-quota-handoff",
+  "display_name": "Antigravity 额度续跑",
+  "description": "使用 Cockpit Tools 轮换接近额度上限的 Antigravity 桌面账号，并核验原会话的新模型输出。",
+  "version": "1.0.0"
+}

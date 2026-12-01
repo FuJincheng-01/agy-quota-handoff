@@ -1,0 +1,9 @@
+{
+  "enabled": true,
+  "group": "gemini",
+  "fiveHourThreshold": 15,
+  "weeklyThreshold": 5,
+  "minimumFiveHour": 30,
+  "minimumWeekly": 10,
+  "pollSeconds": 30
+}

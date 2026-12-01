@@ -1,0 +1,7 @@
+{
+  "command": "node",
+  "args": ["--disable-warning=ExperimentalWarning", "main.mjs"],
+  "restart_policy": "always",
+  "display_name": "Antigravity 额度续跑",
+  "description": "监控额度，通过已打开的 Cockpit Tools 切换，并核验原会话是否继续。"
+}
