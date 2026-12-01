@@ -20,12 +20,14 @@ export function liveQuota(response, group) {
   return { fiveHour: remaining('5h'), weekly: remaining('weekly') };
 }
 
-export function accountQuota(snapshot, group) {
-  if (snapshot?.status !== 'available' || !Array.isArray(snapshot.data?.models)) return null;
+export function accountQuota(account, group, now) {
+  if (account.usage_error || !Array.isArray(account.groups)) return null;
+  const age = now - Date.parse(account.updated_at);
+  if (!Number.isFinite(age) || age < -60_000 || age >= 4 * 60_000) return null;
+  const buckets = account.groups.flatMap(row => row.buckets ?? []);
   const remaining = suffix => {
-    const model = snapshot.data.models.find(row => row.name === `${group}-${suffix}`);
-    if (model?.summary_exhausted) return 0;
-    return validPercent(model?.percentage) ? model.percentage : null;
+    const bucket = buckets.find(row => row.id === `${group}-${suffix}`);
+    return validPercent(bucket?.remaining_percent) ? bucket.remaining_percent : null;
   };
   return { fiveHour: remaining('5h'), weekly: remaining('weekly') };
 }
@@ -36,12 +38,12 @@ export function lowQuota(quota, settings) {
 }
 
 export function chooseAccount(accounts, currentId, lastUsed, now, settings) {
-  return accounts.filter(({ id, quota, disabled }) => id !== currentId && !disabled
+  return accounts.filter(({ id, quota }) => id !== currentId
       && quota?.fiveHour >= settings.minimumFiveHour
       && quota?.weekly >= settings.minimumWeekly
       && now - (lastUsed[id] ?? 0) >= 10 * 60_000)
     .sort((a, b) => (lastUsed[a.id] ?? 0) - (lastUsed[b.id] ?? 0)
-      || a.last_used - b.last_used || a.id.localeCompare(b.id))[0];
+      || a.id.localeCompare(b.id))[0];
 }
 
 export function assessProgress(job, current, evidence, final = false) {

@@ -3,9 +3,9 @@ import { join } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 import { accountQuota, assessProgress, chooseAccount, liveQuota, lowQuota, settingsFor } from './policy.mjs';
 import {
-  activeConversations, cockpitAutoSwitchIsOn, desktop, desktopRpc, identity,
-  inspectConversation, sendContinuation, usingCockpit
+  activeConversations, desktop, desktopRpc, identity, inspectConversation, sendContinuation
 } from './host.mjs';
+import { loadAccounts, startAccountSwitch } from './backend.mjs';
 
 const directory = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
 if (!directory) throw new Error('Antigravity did not provide the sidecar data directory');
@@ -18,9 +18,8 @@ const saved = await readFile(statePath, 'utf8').catch(error => {
   if (error.code !== 'ENOENT') throw error;
   return '{}';
 });
-const state = JSON.parse(saved);
-state.lastUsed ??= {};
-state.nextAttempt ??= 0;
+const previous = JSON.parse(saved);
+const state = previous.schema === 2 ? previous : { schema: 2, lastUsed: {}, nextAttempt: 0 };
 let lastLog = '';
 
 async function save() {
@@ -50,6 +49,7 @@ async function verify(daemon) {
   if (email !== job.targetEmail || daemon.pid === job.sourcePid) {
     if (now < job.accountDeadline) return;
     state.lastResult = { at: now, account: 'unverified', conversations: [] };
+    state.requiresReview = true;
     delete state.pending;
     await save();
     return status('switch_unverified');
@@ -83,7 +83,7 @@ async function verify(daemon) {
     }
     const knownQuotaError = evidence.quotaFailure || (item.quotaFailureBeforeVerification
       && evidence.latest === item.verifiedBaseline);
-    if (knownQuotaError && evidence.current && !evidence.current.running && !item.rescueSent
+    if (knownQuotaError && evidence.current && !evidence.current.running && !evidence.current.busy && !item.rescueSent
       && evidence.current.userIndex === item.userIndex && now - job.accountVerified >= 20_000) {
       // Persist before sending so an uncertain response is never retried.
       item.rescueSent = true;
@@ -106,52 +106,42 @@ async function verify(daemon) {
   return status('handoff_finished', { outcomes: conversations.map(item => item.result) });
 }
 
-async function findCandidate(cockpit, accounts, currentId, settings) {
-  const freshQuota = snapshot => {
-    const age = Date.now() - snapshot?.updatedAt * 1000;
-    return Number.isFinite(age) && age >= -60_000 && age < 4 * 60_000
-      ? accountQuota(snapshot, settings.group) : null;
-  };
-  const eligible = accounts.filter(row => row.id !== currentId && !row.disabled && identity(row.email)
-    && Date.now() - (state.lastUsed[row.id] ?? 0) >= 10 * 60_000);
-  const ordered = eligible.sort((a, b) => (state.lastUsed[a.id] ?? 0) - (state.lastUsed[b.id] ?? 0)
-    || a.last_used - b.last_used);
-  for (const account of ordered) {
-    try {
-      const stored = await cockpit.quota(account.id, false);
-      const quota = freshQuota(stored) ?? freshQuota(await cockpit.quota(account.id, true));
-      const selected = chooseAccount([{ ...account, quota }], currentId, state.lastUsed, Date.now(), settings);
-      if (selected) return selected;
-    } catch (error) { log('candidate_quota_unavailable', { code: safeError(error) }); }
-  }
-  return null;
-}
-
 async function rotate(daemon, quota, settings) {
-  return usingCockpit(async cockpit => {
-    const activeEmail = await desktopAccount(daemon);
-    const accounts = await cockpit.accounts();
-    const matches = accounts.filter(row => identity(row.email) === activeEmail && activeEmail);
-    if (matches.length !== 1) return status('desktop_account_not_managed', { quota });
-    const current = matches[0];
-    const target = await findCandidate(cockpit, accounts, current.id, settings);
-    if (!target) return status('waiting_for_account_quota', { quota });
-    if (await desktopAccount(daemon) !== activeEmail) return;
-    const latestQuota = liveQuota(await desktopRpc(daemon, 'RetrieveUserQuotaSummary', { forceRefresh: true }), settings.group);
-    if (!lowQuota(latestQuota, settings)) return status('monitoring', { group: settings.group, quota: latestQuota });
+  const activeEmail = await desktopAccount(daemon);
+  const before = activeConversations();
+  const accounts = await loadAccounts();
+  if (!accounts.length) return status('waiting_for_enrollment');
+  const byEmail = Map.groupBy(accounts.filter(row => identity(row.email)), row => identity(row.email));
+  const matches = byEmail.get(activeEmail);
+  if (matches?.length !== 1) return status('desktop_account_not_managed', { quota });
+  const current = matches[0];
+  const now = Date.now();
+  const eligible = accounts.filter(row => byEmail.get(identity(row.email))?.length === 1)
+    .map(row => ({ ...row, quota: accountQuota(row, settings.group, now) }));
+  const target = chooseAccount(eligible, current.id, state.lastUsed, now, settings);
+  if (!target) return status('waiting_for_account_quota', { quota });
+  if ((await desktop()).pid !== daemon.pid || await desktopAccount(daemon) !== activeEmail) return;
+  const latestQuota = liveQuota(await desktopRpc(daemon, 'RetrieveUserQuotaSummary', { forceRefresh: true }), settings.group);
+  if (!lowQuota(latestQuota, settings)) return status('monitoring', { group: settings.group, quota: latestQuota });
 
-    const conversations = activeConversations();
-    if (await cockpitAutoSwitchIsOn()) return status('paused_cockpit_auto_switch_on');
-    if ((await desktop()).pid !== daemon.pid || await desktopAccount(daemon) !== activeEmail) return;
-    const now = Date.now();
-    state.lastUsed[current.id] = now;
-    state.nextAttempt = now + 10 * 60_000;
-    state.pending = { targetId: target.id, targetEmail: identity(target.email), sourcePid: daemon.pid,
-      accountDeadline: now + 3 * 60_000, conversations };
-    await save();
-    await status('switch_requested', { quota: latestQuota, conversations: conversations.length });
-    await cockpit.restartSwitch(target.id);
-  });
+  const currentRuns = activeConversations();
+  const conversations = new Map(currentRuns.map(row => [row.id, row]));
+  for (const row of before.filter(row => !conversations.has(row.id))) {
+    try {
+      const evidence = inspectConversation(row.id, row.baseline);
+      if (evidence.quotaFailure && evidence.current?.userIndex === row.userIndex) conversations.set(row.id, row);
+    } catch {}
+  }
+  if (!settingsFor(JSON.parse(await readFile(new URL('settings.json', import.meta.url), 'utf8'))).enabled
+    || (await desktop()).pid !== daemon.pid || await desktopAccount(daemon) !== activeEmail) return;
+  const requestedAt = Date.now();
+  state.lastUsed[current.id] = requestedAt;
+  state.nextAttempt = requestedAt + 10 * 60_000;
+  state.pending = { targetId: target.id, targetEmail: identity(target.email), sourcePid: daemon.pid,
+    accountDeadline: requestedAt + 3 * 60_000, conversations: [...conversations.values()] };
+  await save();
+  await status('switch_requested', { quota: latestQuota, conversations: conversations.size });
+  await startAccountSwitch(target.id);
 }
 
 log('sidecar_started');
@@ -165,11 +155,12 @@ while (true) {
       interval = 5000;
       if (Date.now() >= state.pending.accountDeadline && !state.pending.accountVerified) {
         state.lastResult = { at: Date.now(), account: 'unverified', conversations: [] };
+        state.requiresReview = true;
         delete state.pending;
         await save();
         await status('switch_unverified');
       } else await verify(await desktop());
-    } else if (await cockpitAutoSwitchIsOn()) await status('paused_cockpit_auto_switch_on');
+    } else if (state.requiresReview) await status('switch_unverified');
     else {
       const daemon = await desktop();
       const quota = liveQuota(await desktopRpc(daemon, 'RetrieveUserQuotaSummary', { forceRefresh: true }), settings.group);
@@ -180,7 +171,9 @@ while (true) {
         await save();
         await rotate(daemon, quota, settings);
         if (state.pending) interval = 5000;
-      } else if (state.status?.event !== 'waiting_for_account_quota') await status('switch_cooldown', { quota });
+      } else if (!['waiting_for_account_quota', 'waiting_for_enrollment', 'desktop_account_not_managed'].includes(state.status?.event)) {
+        await status('switch_cooldown', { quota });
+      }
     }
   } catch (error) {
     await status(state.pending ? 'awaiting_handoff_verification' : 'monitor_error', { code: safeError(error) });

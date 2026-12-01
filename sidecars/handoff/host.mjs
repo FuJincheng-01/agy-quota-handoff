@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -7,17 +6,11 @@ import { promisify } from 'node:util';
 
 const home = process.env.USERPROFILE;
 const appPath = join(home, '.gemini', 'antigravity');
-const cockpitPath = join(home, '.antigravity_cockpit');
 const idPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const validPort = value => Number.isInteger(value) && value >= 1024 && value <= 65535;
 const exec = promisify(execFile);
 const fileJson = async path => JSON.parse((await readFile(path, 'utf8')).replace(/^\uFEFF/, ''));
 export const identity = email => String(email ?? '').trim().toLowerCase();
-
-export async function cockpitAutoSwitchIsOn() {
-  const config = await fileJson(join(cockpitPath, 'config.json'));
-  return config.auto_switch_enabled === true;
-}
 
 export async function desktop() {
   const dir = join(appPath, 'daemon');
@@ -52,58 +45,6 @@ export async function desktopRpc(daemon, method, body = {}) {
   return response.json();
 }
 
-export async function usingCockpit(action) {
-  const server = await fileJson(join(cockpitPath, 'server.json'));
-  if (!validPort(server.ws_port) || server.automation_version !== 1 || !server.auth_token
-    || !Number.isSafeInteger(server.pid) || server.pid <= 0) {
-    throw new Error('cockpit_automation_unavailable');
-  }
-  try { process.kill(server.pid, 0); }
-  catch { throw new Error('cockpit_unavailable'); }
-  const ws = new WebSocket(`ws://127.0.0.1:${server.ws_port}`);
-  const pending = new Map();
-  ws.addEventListener('message', ({ data }) => {
-    let message;
-    try { message = JSON.parse(data); } catch { return; }
-    const payload = message.payload;
-    const slot = pending.get(payload?.requestId ?? payload?.request_id);
-    if (!slot) return;
-    if (message.type === slot.type && payload.status !== 'error') slot.finish(null, payload);
-    else if (message.type === 'response.error' || payload.status === 'error') slot.finish('cockpit_request_failed');
-  });
-  const close = () => { for (const slot of pending.values()) slot.finish('cockpit_disconnected'); };
-  ws.addEventListener('close', close);
-  ws.addEventListener('error', close);
-  try {
-    await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('cockpit_connect_timeout')), 3000);
-      ws.addEventListener('open', () => { clearTimeout(timer); resolve(); }, { once: true });
-      ws.addEventListener('error', () => { clearTimeout(timer); reject(new Error('cockpit_unavailable')); }, { once: true });
-    });
-    const request = (type, responseType, payload, timeoutMs) => new Promise((resolve, reject) => {
-      const requestId = randomUUID();
-      const timer = setTimeout(() => finish('cockpit_request_timeout'), timeoutMs);
-      function finish(code, value) {
-        clearTimeout(timer);
-        pending.delete(requestId);
-        if (code) reject(new Error(code));
-        else resolve(value);
-      }
-      pending.set(requestId, { type: responseType, finish });
-      try { ws.send(JSON.stringify({ type, payload: payload(requestId) })); }
-      catch { finish('cockpit_disconnected'); }
-    });
-    const automation = (command, timeoutMs) => request('request.automation', 'response.automation',
-      requestId => ({ version: 1, requestId, authToken: server.auth_token, command: { platform: 'antigravity', ...command } }), timeoutMs);
-    return await action({
-      accounts: async () => (await request('request.get_accounts', 'response.accounts', request_id => ({ request_id }), 4000)).accounts,
-      quota: async (accountId, refresh) => (await automation({ operation: 'quota', accountId, refresh }, 40_000)).data.quota,
-      restartSwitch: account_id => request('request.switch_account', 'response.success',
-        request_id => ({ request_id, account_id, runtime_target: 'antigravity', launch_on_switch: true }), 120_000)
-    });
-  } finally { ws.close(); }
-}
-
 function queryDb(path, query, args = []) {
   const db = new DatabaseSync(path, { readOnly: true });
   try { return db.prepare(query).all(...args); }
@@ -113,6 +54,7 @@ function queryDb(path, query, args = []) {
 function summaries(select, args) {
   return queryDb(join(appPath, 'conversation_summaries.db'), `
     SELECT conversation_id AS id, status = 'CASCADE_RUN_STATUS_RUNNING' AS running,
+      not_fully_idle AS busy,
       last_user_input_step_index AS userIndex
     FROM conversation_summaries WHERE ${select}`, args);
 }

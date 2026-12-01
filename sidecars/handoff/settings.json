@@ -1,5 +1,5 @@
 {
-  "enabled": true,
+  "enabled": false,
   "group": "gemini",
   "fiveHourThreshold": 15,
   "weeklyThreshold": 5,

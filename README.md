@@ -1,49 +1,68 @@
 # Antigravity 额度续跑
 
-Windows 上的 Antigravity 桌面插件。它在额度偏低时通过已打开的 Cockpit Tools 轮换本机已登录的账号，并在桌面端恢复后检查原会话是否产生新的模型输出。
+在 Windows 的 Antigravity 桌面端自动轮换已授权的账号，并确认长任务是否在**同一个会话**里继续。v2 安装包内附 `agy-auth` 作为账号后端，安装、额度读取和切换都无需 Cockpit Tools。
 
-Cockpit Tools 已内置按阈值自动切号。如果只需要切号，可以直接使用它的内置功能。使用本插件调度时，在 Cockpit Tools 里关闭 Antigravity 内置自动切号。插件检测到内置切号开启时会暂停自己的调度。 [Cockpit Tools 发布记录](https://github.com/jlcodes99/cockpit-tools/releases)
+切号是接力的第一步。插件会在切号前记录正在运行的会话，新账号载入后逐个检查是否出现新的模型输出。识别到原回合因额度错误中断，且会话已经空闲时，会尝试发送一次续跑消息。有输出才报告续跑结果，无法确认时保留相应状态。
 
 ## 安装
 
-使用 Windows、Node.js 24+、PowerShell 7 和 Antigravity 桌面版。首版针对 Antigravity **2.36.0** 和 Cockpit Tools **1.5.0** 开发，依赖这两个版本的本地接口和会话格式。先打开过 Antigravity，并在 Cockpit Tools 中启用插件联动的 WebSocket 服务、准备至少两个可用账号。
+支持 Windows x64 / ARM64、Node.js 24+、PowerShell 7 和 Antigravity 桌面版。插件的本地接口及会话格式以 Antigravity 2.36.0 为基准。发行包内附并校验 `agy-auth` 0.5.3，安装时无需另装账号管理器。
 
-从 [GitHub Releases](https://github.com/FuJincheng-01/agy-quota-handoff/releases) 下载并解压发行包。在解压目录运行：
+1. 从 [GitHub Releases](https://github.com/FuJincheng-01/agy-quota-handoff/releases/latest) 下载并解压 ZIP，运行：
 
-```powershell
-pwsh -NoProfile -File ./Install.ps1
-```
+   ```powershell
+   pwsh -NoProfile -File ./Install.ps1
+   ```
 
-安装程序会把插件放入 `%USERPROFILE%\.gemini\config\plugins\agy-quota-handoff`，并启用它的后台进程。在 Antigravity 的「自定义 → 已安装」中可管理插件。将插件目录内 `sidecars/handoff/settings.json` 的 `enabled` 改为 `false` 也可暂停监测。 [Antigravity 插件与 Sidecar 文档](https://antigravity.google/docs/sidecars/)
+2. 使用 Antigravity 自带的 Google 登录流程，依次登录你准备轮换的个人账号。每次确认桌面端登录完成后，使用不同的别名将账号加入本机账号池：
 
-## 默认调度与续跑
+   ```powershell
+   $auth = Join-Path $env:USERPROFILE '.gemini\config\plugins\agy-quota-handoff\backend\agy-auth.exe'
+   & $auth add --target=desktop --alias primary
+   # 在 Antigravity 中登录第二个账号后执行
+   & $auth add --target=desktop --alias backup
+   & $auth usage --all
+   ```
 
-| 条件 | 默认值 |
+   确认两个账号都能读取目标额度组。若后端提示找不到用于额度查询的 `agy`，安装 [官方 Antigravity CLI](https://antigravity.google/docs/cli/overview) 后重新执行额度检查。账号后端在本机保存加密的登录快照。 [agy-auth 存储与使用说明](https://github.com/fikrilal/agy-auth/blob/v0.5.3/docs/user-guide.md)
+
+3. 将已安装插件的 `sidecars/handoff/settings.json` 中 `enabled` 改成 `true`。插件默认暂停，便于先核对账号池。保持一个自动切号程序运行，以免多个程序同时切换同一桌面端。
+
+从 1.x 升级时，先在 Antigravity 的「自定义 → 已安装」中停用旧版，将旧插件目录移出 `%USERPROFILE%\.gemini\config\plugins\`，再运行 v2 安装脚本。 [Antigravity 本地插件与 Sidecar 文档](https://antigravity.google/docs/sidecars/)
+
+## 调度默认值
+
+| 项目 | 默认值 |
 | --- | --- |
-| 额度组 | Gemini，包含 Neon。使用 Claude/GPT 可将 `group` 改为 `3p` |
+| 额度组 | Gemini，包含 Neon。Claude/GPT 组填 `3p` |
 | 检查间隔 | 30 秒 |
-| 切换条件 | 五小时额度 ≤ 15%，或周额度 ≤ 5% |
-| 候选条件 | 五小时额度 ≥ 30%，周额度 ≥ 10%，额度数据有效且近期确认 |
-| 排序 | 最久未轮到的合格账号优先，成功发起切换后至少冷却 10 分钟 |
+| 触发 | 五小时额度 ≤ 15%，或周额度 ≤ 5% |
+| 候选门槛 | 五小时额度 ≥ 30%，周额度 ≥ 10%，且额度快照有效 |
+| 顺序 | 优先选择最久没有轮到的合格账号，切换间隔至少 10 分钟 |
 
-切号会重新打开 Antigravity。桌面版会尝试恢复此前正在运行的会话，插件随后核对桌面端账号和原会话中的新模型输出。若原会话已空闲，并出现可识别的额度失败，插件会尝试向该会话发一次续跑消息。续跑消息提醒代理检查仍在运行的命令与已完成的步骤。额度可能在两次检查间降到零，重启也可能中止进程中的工具调用。可用额度仍取决于各账号的配额和恢复时间。 [Antigravity 自动恢复说明](https://antigravity.google/docs/changelog?version=2.35.1)
+切号会重新打开 Antigravity。桌面版会尝试恢复活跃会话，重新打开时执行中的工具调用可能中断。插件的续跑提示会要求先检查仍在运行的命令和已有结果。额度可能在两次检查间从阈值以上降至零。可用时长取决于各账号的额度和重置时间。 [Antigravity 自动恢复说明](https://antigravity.google/docs/changelog?version=2.35.1)
 
 ## 查看结果
 
-后台日志与状态位于 `%USERPROFILE%\.gemini\antigravity\sidecar_data\agy-quota-handoff\handoff\` 的 `logs/sidecar.log` 和 `data/state.json`。日志默认不记录账号凭据或对话内容。状态文件包含用于跨重启核对的本地账号标识和会话 ID，请留在本机。
+在 `%USERPROFILE%\.gemini\antigravity\sidecar_data\agy-quota-handoff\handoff\` 中查看 `logs/sidecar.log` 和 `data/state.json`：
 
-- `monitoring` 表示后台在监测额度。
-- `paused_cockpit_auto_switch_on` 表示 Cockpit Tools 的内置切号已开启。
-- `waiting_for_account_quota` 表示暂时没有满足要求的候选账号。
-- `switch_verified` 表示桌面端已确认使用新账号。
-- `continued` 或 `resumed` 表示在原会话观察到了新模型输出。其余会话结果表示输出尚未确认或检测到新的用户回合。
+| 状态 | 含义 |
+| --- | --- |
+| `monitoring` | 正在监测当前账号额度 |
+| `waiting_for_enrollment` | 尚未找到已授权账号 |
+| `waiting_for_account_quota` | 暂时没有合格的备用账号 |
+| `switch_verified` | 桌面端已确认新账号 |
+| `continued` / `resumed` | 原会话出现了可验证的新模型输出 |
+| `switch_unverified` | 无法确认目标账号，自动调度已暂停 |
 
-## 测试
+发生 `switch_unverified` 后，先在桌面端和 `agy-auth usage --all` 核对账号状态。确认正常后，停用插件、将 `data/state.json` 移走作为备份，再启用插件。状态文件包含本地会话 ID 和用于核验的账号标识，请留在本机。日志不记录凭据或对话内容。
+
+## 测试与许可证
 
 ```powershell
 node --disable-warning=ExperimentalWarning --test
 ```
 
-首版实机检查验证了 Sidecar 启动、桌面端额度、Cockpit Tools 账号与额度接口，以及原会话的进度数据格式。隔离环境模拟了低额度触发、Cockpit 切号、新账号确认和原会话的新输出。真实低额度下的切号与续跑仍待验证。
+已验证 Windows 安装包、后端 CLI 契约和隔离环境中的切号与同会话验收。需要两个真实已授权账号的低额度接力仍待实机验证。
 
-本项目采用 MIT 许可证。接口参考 [Cockpit Tools v1.5.0](https://github.com/jlcodes99/cockpit-tools/tree/v1.5.0) 和 [Antigravity Sidecar 文档](https://antigravity.google/docs/sidecars/)。
+本项目采用 MIT 许可证。发行包内附的 [agy-auth v0.5.3](https://github.com/fikrilal/agy-auth/tree/v0.5.3) 同样采用 MIT 许可证，随附其原始许可文件。账号后端通过独立进程运行，插件通过其命令行接口取得账号标识和额度。

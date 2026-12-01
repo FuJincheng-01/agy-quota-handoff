@@ -21,13 +21,16 @@ test('recognizes the correct quota group and only measured low limits', () => {
 });
 
 test('preserves known zeroes, rejects stale rows and skips partial or depleted quota', () => {
-  const all = { models: [{ name: 'gemini-5h', percentage: 56 },
-    { name: 'gemini-weekly', percentage: 10, summary_exhausted: true }] };
-  assert.deepEqual(accountQuota({ status: 'available', data: all }, 'gemini'), { fiveHour: 56, weekly: 0 });
-  assert.equal(accountQuota({ status: 'stale', data: all }, 'gemini'), null);
+  const now = 1_000_000;
+  const all = { updated_at: new Date(now).toISOString(), groups: [{ buckets: [
+    { id: 'gemini-5h', remaining_percent: 56 }, { id: 'gemini-weekly', remaining_percent: 0 }
+  ] }] };
+  assert.deepEqual(accountQuota(all, 'gemini', now), { fiveHour: 56, weekly: 0 });
+  assert.equal(accountQuota({ ...all, usage_error: 'network' }, 'gemini', now), null);
+  assert.equal(accountQuota(all, 'gemini', now + 241_000), null);
   const rows = [candidate('current', 90, 90), candidate('weekly-empty', 100, 0),
-    candidate('disabled', 100, 100, { disabled: true }), candidate('unknown', 100, null)];
-  assert.equal(chooseAccount(rows, 'current', {}, 1_000_000, settings), undefined);
+    candidate('unknown', 100, null)];
+  assert.equal(chooseAccount(rows, 'current', {}, now, settings), undefined);
 });
 
 test('rotates among eligible accounts without bouncing back during cooldown', () => {
